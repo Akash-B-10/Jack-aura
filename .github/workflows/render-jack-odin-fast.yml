@@ -483,5 +483,50 @@ jobs:
     needs: [generate-audio, render-chunks]
     runs-on: ubuntu-latest
     steps:
-      - name: Setup FFmpeg
+- name: Setup FFmpeg
         uses: AnimMouse/setup-ffmpeg@v1
+
+      - name: Download All Artifacts Flat
+        uses: actions/download-artifact@v4
+        with:
+          path: ./merged_inputs
+          merge-multiple: true
+
+      - name: Verify All Chunks & Merge
+        env:
+          RENDER_MODE: ${{ inputs.mode }}
+        run: |
+          set -e
+          cd merged_inputs
+          ls -lh
+          rm -f concat.txt
+
+          if [ "$RENDER_MODE" = "preview_only" ]; then
+            test -s chunk_0.mp4 || (echo "ERROR: Missing chunk_0.mp4" && exit 1)
+            cp chunk_0.mp4 ../jack-odin-preview-1080p.mp4
+          else
+            test -s voiceover.mp3 || (echo "ERROR: Missing or empty voiceover.mp3" && exit 1)
+            for i in 0 1 2 3 4 5 6 7; do
+              test -s "chunk_${i}.mp4" || (echo "ERROR: Missing or empty chunk_${i}.mp4" && exit 1)
+              echo "file 'chunk_${i}.mp4'" >> concat.txt
+            done
+            ffmpeg -y -f concat -safe 0 -i concat.txt -c copy video_only.mp4
+            ffmpeg -y -i video_only.mp4 -i voiceover.mp3 \
+              -filter_complex "[1:a]apad[a]" \
+              -map 0:v:0 -map "[a]" \
+              -c:v copy -c:a aac -b:a 192k -shortest \
+              ../jack-odin-final-1080p.mp4
+            ffmpeg -y -ss 7.5 -t 5 -i ../jack-odin-final-1080p.mp4 \
+              -c:v libx264 -preset veryfast -crf 19 -pix_fmt yuv420p \
+              -c:a aac -b:a 192k \
+              ../jack-odin-preview-1080p.mp4 || true
+          fi
+
+          ls -lh ../jack-odin-*.mp4
+
+      - name: Upload Final Video & Full-Quality Preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: jack-odin-output
+          path: jack-odin-*.mp4
+          compression-level: 0
