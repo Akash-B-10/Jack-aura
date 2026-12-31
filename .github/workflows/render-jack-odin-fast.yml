@@ -483,6 +483,5 @@ jobs:
     needs: [generate-audio, render-chunks]
     runs-on: ubuntu-latest
     steps:
-      - name: Install FFmpeg
-        run: |
-          su
+      - name: Setup FFmpeg
+        uses: AnimMouse/setup-ffmpeg@v1
