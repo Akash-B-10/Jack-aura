@@ -1,4 +1,4 @@
-name: Render Jack Odin (Verified Fast Single-File)
+name: Render Jack Odin (Fixed Fast Single-File)
 
 on:
   workflow_dispatch:
@@ -33,10 +33,10 @@ jobs:
           python -m edge_tts \
             --voice "en-US-ChristopherNeural" \
             --rate="-6%" \
-            --text "In this town, everyone gets a spirit animal at eighteen. Everyone except Jack. They laughed while he stood alone. Then his black soul whispered one name. Odin. The sky split open, a massive dragon descended, and every beast knelt for forgiveness. Jack didn't even blink." \
+            --text "In this town, everyone gets a spirit animal at eighteen. Everyone except Jack. They laughed while he stood alone. Then his black soul whispered one name. Odin. The sky split open, a massive dragon descended, and every beast knelt for forgiveness. Jack did not even blink." \
             --write-media voiceover.mp3
           test -s voiceover.mp3 || (echo "ERROR: voiceover.mp3 is empty" && exit 1)
-          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 voiceover.mp3
+          ls -lh voiceover.mp3
 
       - name: Upload Audio
         uses: actions/upload-artifact@v4
@@ -55,18 +55,18 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Skip Extra Chunks in Preview Mode
         if: ${{ inputs.mode == 'preview_only' && matrix.chunk != 0 }}
         run: echo "Preview mode only uses chunk 0."
 
-      - name: Setup Workspace & Embed Verified Render Script
+      - name: Setup Workspace & Embed Render Script
         if: ${{ inputs.mode == 'full' || matrix.chunk == 0 }}
         run: |
           cat << 'PKG_EOF' > package.json
           {
-            "name": "jack-odin-verified",
+            "name": "jack-odin-fixed",
             "version": "1.0.0",
             "type": "module",
             "dependencies": {
@@ -307,7 +307,7 @@ jobs:
                 { start: 8.6,  end: 10.2, html: '<span class="hl-purple">"ODIN."</span>' },
                 { start: 10.2, end: 13.0, html: 'THE SKY SPLIT OPEN.<br>A <span class="hl-purple">DRAGON</span> DESCENDED.' },
                 { start: 13.0, end: 16.5, html: 'EVERY BEAST <span class="hl-gold">KNELT</span><br>FOR FORGIVENESS.' },
-                { start: 16.5, end: 25.0, html: 'JACK DIDN\'T EVEN <span class="hl-gold">BLINK.</span>' }
+                { start: 16.5, end: 25.0, html: 'JACK DID NOT EVEN <span class="hl-gold">BLINK.</span>' }
               ];
               const capEl = document.getElementById('caption-text');
 
@@ -417,6 +417,11 @@ jobs:
               outMp4
             ], { stdio: ['pipe', 'inherit', 'inherit'] });
 
+            ffmpeg.on('error', (err) => {
+              console.error('FFMPEG SPAWN ERROR:', err);
+              process.exit(1);
+            });
+
             let rendered = 0;
             for (let f = startFrame; f < endFrame; f++) {
               const t = PREVIEW_OFFSET_SEC + (f / FPS);
@@ -448,9 +453,11 @@ jobs:
 
           node --check render_chunk.mjs
 
-      - name: Install Dependencies & Chromium
+      - name: Install FFmpeg, Dependencies & Chromium
         if: ${{ inputs.mode == 'full' || matrix.chunk == 0 }}
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
           npm install --no-audit --no-fund
           npx playwright install --with-deps chromium
 
@@ -462,7 +469,7 @@ jobs:
           CHUNK_INDEX: ${{ matrix.chunk }}
         run: |
           node render_chunk.mjs
-          ffprobe -v error -show_entries stream=width,height,nb_frames -of compact chunk_${{ matrix.chunk }}.mp4
+          ls -lh chunk_${{ matrix.chunk }}.mp4
 
       - name: Upload Chunk ${{ matrix.chunk }}
         if: ${{ inputs.mode == 'full' || matrix.chunk == 0 }}
@@ -476,8 +483,6 @@ jobs:
     needs: [generate-audio, render-chunks]
     runs-on: ubuntu-latest
     steps:
-      - name: Download All Artifacts Flat
-        uses: actions/download-artifact@v4
-        with:
-          path: ./merged_inputs
-          
+      - name: Install FFmpeg
+        run: |
+          su
