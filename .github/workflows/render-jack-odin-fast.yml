@@ -1,0 +1,483 @@
+name: Render Jack Odin (Verified Fast Single-File)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Render mode (preview_only = 5s full-1080p drop test in ~2m, full = complete short in ~15-20m)"
+        required: true
+        default: "preview_only"
+        type: choice
+        options:
+          - preview_only
+          - full
+      duration_sec:
+        description: "Full video duration in seconds (ignored in preview_only)"
+        required: true
+        default: "20"
+        type: string
+
+jobs:
+  generate-audio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Edge-TTS
+        run: python -m pip install --quiet edge-tts
+
+      - name: Generate Voiceover & Verify
+        run: |
+          python -m edge_tts \
+            --voice "en-US-ChristopherNeural" \
+            --rate="-6%" \
+            --text "In this town, everyone gets a spirit animal at eighteen. Everyone except Jack. They laughed while he stood alone. Then his black soul whispered one name. Odin. The sky split open, a massive dragon descended, and every beast knelt for forgiveness. Jack didn't even blink." \
+            --write-media voiceover.mp3
+          test -s voiceover.mp3 || (echo "ERROR: voiceover.mp3 is empty" && exit 1)
+          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 voiceover.mp3
+
+      - name: Upload Audio
+        uses: actions/upload-artifact@v4
+        with:
+          name: voiceover-audio
+          path: voiceover.mp3
+          compression-level: 0
+
+  render-chunks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Skip Extra Chunks in Preview Mode
+        if: ${{ inputs.mode == 'preview_only' && matrix.chunk != 0 }}
+        run: echo "Preview mode only uses chunk 0."
+
+      - name: Setup Workspace & Embed Verified Render Script
+        if: ${{ inputs.mode == 'full' || matrix.chunk == 0 }}
+        run: |
+          cat << 'PKG_EOF' > package.json
+          {
+            "name": "jack-odin-verified",
+            "version": "1.0.0",
+            "type": "module",
+            "dependencies": {
+              "playwright": "^1.49.0",
+              "three": "0.147.0"
+            }
+          }
+          PKG_EOF
+
+          cat << 'SCRIPT_EOF' > render_chunk.mjs
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { spawn } from 'node:child_process';
+          import { chromium } from 'playwright';
+
+          const MODE = process.env.RENDER_MODE || 'full';
+          const CHUNK_INDEX = Number(process.env.CHUNK_INDEX ?? 0);
+          const TOTAL_CHUNKS = MODE === 'preview_only' ? 1 : 8;
+          const FPS = 30;
+          const DURATION_SEC = MODE === 'preview_only' ? 5 : Math.max(8, Number(process.env.DURATION_SEC ?? 20));
+          const PREVIEW_OFFSET_SEC = MODE === 'preview_only' ? 7.5 : 0;
+
+          const totalFrames = Math.ceil(FPS * DURATION_SEC);
+          const framesPerChunk = Math.ceil(totalFrames / TOTAL_CHUNKS);
+          const startFrame = CHUNK_INDEX * framesPerChunk;
+          const endFrame = Math.min(totalFrames, startFrame + framesPerChunk);
+          const outMp4 = `chunk_${CHUNK_INDEX}.mp4`;
+
+          const htmlContent = `<!DOCTYPE html>
+          <html>
+          <head>
+            <meta charset="utf-8" />
+            <style>
+              html, body {
+                margin: 0; padding: 0; overflow: hidden;
+                background: #05050a; width: 1080px; height: 1920px;
+                font-family: 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif;
+              }
+              canvas { display: block; width: 1080px; height: 1920px; }
+              #caption-wrap {
+                position: absolute;
+                left: 60px; right: 60px;
+                bottom: 340px;
+                text-align: center;
+                pointer-events: none;
+                z-index: 10;
+              }
+              #caption-text {
+                display: inline-block;
+                font-size: 82px;
+                line-height: 1.1;
+                font-weight: 900;
+                letter-spacing: 2px;
+                text-transform: uppercase;
+                color: #ffffff;
+                -webkit-text-stroke: 4px #000000;
+                text-shadow: 0 10px 28px rgba(0, 0, 0, 0.95), 0 0 24px rgba(168, 85, 247, 0.7);
+              }
+              .hl-gold { color: #facc15; }
+              .hl-purple { color: #c084fc; }
+            </style>
+          </head>
+          <body>
+          <div id="caption-wrap"><div id="caption-text"></div></div>
+          <script>
+            window.initScene = () => {
+              const W = 1080, H = 1920;
+              const scene = new THREE.Scene();
+              scene.fog = new THREE.FogExp2(0x090614, 0.028);
+
+              const camera = new THREE.PerspectiveCamera(46, W / H, 0.1, 220);
+              const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+              renderer.setSize(W, H, false);
+              renderer.setPixelRatio(1);
+              document.body.appendChild(renderer.domElement);
+
+              scene.add(new THREE.AmbientLight(0x3a2860, 1.5));
+              const rimLight = new THREE.DirectionalLight(0x88ccff, 2.8);
+              rimLight.position.set(6, 14, -8);
+              scene.add(rimLight);
+
+              const auraLight = new THREE.PointLight(0x9333ea, 0, 38);
+              auraLight.position.set(0, 3.5, 2);
+              scene.add(auraLight);
+
+              const flashLight = new THREE.DirectionalLight(0xe9d5ff, 0);
+              flashLight.position.set(0, 20, -10);
+              scene.add(flashLight);
+
+              const ground = new THREE.Mesh(
+                new THREE.PlaneGeometry(120, 120),
+                new THREE.MeshStandardMaterial({ color: 0x0f0f17, roughness: 0.7, metalness: 0.2 })
+              );
+              ground.rotation.x = -Math.PI / 2;
+              scene.add(ground);
+
+              // Emperor Jack
+              const jack = new THREE.Group();
+              const jBody = new THREE.Mesh(
+                new THREE.BoxGeometry(1.1, 1.65, 0.6),
+                new THREE.MeshStandardMaterial({ color: 0x16161f, roughness: 0.45 })
+              );
+              jBody.position.y = 1.85;
+              const jCape = new THREE.Mesh(
+                new THREE.BoxGeometry(1.35, 1.8, 0.12),
+                new THREE.MeshStandardMaterial({ color: 0x881337, roughness: 0.55 })
+              );
+              jCape.position.set(0, 1.75, -0.38);
+              const jHead = new THREE.Mesh(
+                new THREE.BoxGeometry(0.76, 0.76, 0.76),
+                new THREE.MeshStandardMaterial({ color: 0xe6c2a0, roughness: 0.6 })
+              );
+              jHead.position.y = 3.1;
+              const jCrown = new THREE.Mesh(
+                new THREE.TorusGeometry(0.43, 0.065, 8, 24),
+                new THREE.MeshStandardMaterial({ color: 0xfacc15, metalness: 0.85, roughness: 0.18 })
+              );
+              jCrown.rotation.x = Math.PI / 2;
+              jCrown.position.y = 3.5;
+              jack.add(jBody, jCape, jHead, jCrown);
+              scene.add(jack);
+
+              // Kneeling Spirit Animals
+              const spiritAnimals = [];
+              function createSpiritAnimal(colorHex, x, z, faceDir) {
+                const group = new THREE.Group();
+                const mat = new THREE.MeshStandardMaterial({
+                  color: colorHex,
+                  emissive: colorHex,
+                  emissiveIntensity: 1.1,
+                  transparent: true,
+                  opacity: 0.82,
+                  roughness: 0.3
+                });
+
+                const torso = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.9, 1.9), mat);
+                torso.position.y = 1.45;
+                const head = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.7, 0.85), mat);
+                head.position.set(0, 2.05, 1.05);
+
+                const legGeo = new THREE.BoxGeometry(0.28, 1.1, 0.28);
+                const fl = new THREE.Mesh(legGeo, mat); fl.position.set(-0.36, 0.55, 0.65);
+                const fr = new THREE.Mesh(legGeo, mat); fr.position.set(0.36, 0.55, 0.65);
+                const bl = new THREE.Mesh(legGeo, mat); bl.position.set(-0.36, 0.55, -0.65);
+                const br = new THREE.Mesh(legGeo, mat); br.position.set(0.36, 0.55, -0.65);
+
+                group.add(torso, head, fl, fr, bl, br);
+                group.position.set(x, 0, z);
+                group.rotation.y = faceDir;
+                scene.add(group);
+                spiritAnimals.push({ group, torso, head, fl, fr });
+              }
+
+              createSpiritAnimal(0x38bdf8, -3.8, -1.5, 0.65);
+              createSpiritAnimal(0xf59e0b,  3.8, -1.5, -0.65);
+              createSpiritAnimal(0x34d399, -5.2, -5.0, 0.45);
+              createSpiritAnimal(0xf43f5e,  5.2, -5.0, -0.45);
+
+              // Dragon
+              const dragon = new THREE.Group();
+              const dBody = new THREE.Mesh(
+                new THREE.BoxGeometry(3.6, 2.4, 6.2),
+                new THREE.MeshStandardMaterial({ color: 0x09090f, emissive: 0x3b0764, emissiveIntensity: 1.0 })
+              );
+              const dEyeL = new THREE.Mesh(
+                new THREE.BoxGeometry(0.35, 0.2, 0.2),
+                new THREE.MeshBasicMaterial({ color: 0xe879f9 })
+              );
+              dEyeL.position.set(-0.8, 0.5, 3.15);
+              const dEyeR = dEyeL.clone();
+              dEyeR.position.x = 0.8;
+
+              const wingL = new THREE.Mesh(
+                new THREE.BoxGeometry(8.2, 0.24, 3.2),
+                new THREE.MeshStandardMaterial({ color: 0x1e1b4b, emissive: 0x581c87, emissiveIntensity: 0.7 })
+              );
+              wingL.position.set(-5.2, 0.9, 0);
+              const wingR = wingL.clone();
+              wingR.position.x = 5.2;
+              dragon.add(dBody, dEyeL, dEyeR, wingL, wingR);
+              dragon.position.set(0, 34, -10);
+              scene.add(dragon);
+
+              // Sky Rift
+              const rift = new THREE.Mesh(
+                new THREE.PlaneGeometry(24, 1.8),
+                new THREE.MeshBasicMaterial({ color: 0xc084fc, transparent: true, opacity: 0 })
+              );
+              rift.position.set(0, 15, -18);
+              scene.add(rift);
+
+              // Aura & Lightning Particles
+              const P_COUNT = 260;
+              const pPos = new Float32Array(P_COUNT * 3);
+              const pSeeds = [];
+              for (let i = 0; i < P_COUNT; i++) {
+                const angle = (i / P_COUNT) * Math.PI * 2 * 7;
+                const radius = 1.2 + (i % 19) * 0.45;
+                pSeeds.push({ angle, radius, speed: 1.5 + (i % 7) * 0.45, offset: (i * 0.13) % 10 });
+                pPos[i * 3] = Math.cos(angle) * radius;
+                pPos[i * 3 + 1] = (i % 12);
+                pPos[i * 3 + 2] = Math.sin(angle) * radius - 2;
+              }
+              const pGeo = new THREE.BufferGeometry();
+              pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+              const pMat = new THREE.PointsMaterial({
+                color: 0xd8b4fe,
+                size: 0.22,
+                transparent: true,
+                opacity: 0,
+                blending: THREE.AdditiveBlending
+              });
+              scene.add(new THREE.Points(pGeo, pMat));
+
+              // 3D Lightning Bolts
+              const bolts = [];
+              const boltMat = new THREE.LineBasicMaterial({ color: 0xf3e8ff, transparent: true, opacity: 0 });
+              for (let b = 0; b < 4; b++) {
+                const pts = [];
+                const bx = (b - 1.5) * 4.2;
+                for (let s = 0; s <= 10; s++) {
+                  pts.push(new THREE.Vector3(
+                    bx + ((s % 2 === 0 ? 1 : -1) * 0.65),
+                    15 - s * 1.5,
+                    -10 + (b % 2) * 2
+                  ));
+                }
+                const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), boltMat.clone());
+                scene.add(line);
+                bolts.push(line);
+              }
+
+              const captions = [
+                { start: 0.0,  end: 2.8,  html: 'IN THIS TOWN,<br>EVERYONE GETS A <span class="hl-gold">SPIRIT ANIMAL</span>' },
+                { start: 2.8,  end: 4.8,  html: 'EVERYONE...<br>EXCEPT <span class="hl-gold">JACK.</span>' },
+                { start: 4.8,  end: 6.8,  html: 'THEY LAUGHED WHILE<br>HE STOOD ALONE.' },
+                { start: 6.8,  end: 8.6,  html: 'HIS BLACK SOUL WHISPERED<br>ONE NAME...' },
+                { start: 8.6,  end: 10.2, html: '<span class="hl-purple">"ODIN."</span>' },
+                { start: 10.2, end: 13.0, html: 'THE SKY SPLIT OPEN.<br>A <span class="hl-purple">DRAGON</span> DESCENDED.' },
+                { start: 13.0, end: 16.5, html: 'EVERY BEAST <span class="hl-gold">KNELT</span><br>FOR FORGIVENESS.' },
+                { start: 16.5, end: 25.0, html: 'JACK DIDN\'T EVEN <span class="hl-gold">BLINK.</span>' }
+              ];
+              const capEl = document.getElementById('caption-text');
+
+              window.renderFrame = (t) => {
+                const active = captions.find((c) => t >= c.start && t < c.end);
+                capEl.innerHTML = active ? active.html : '';
+
+                const dropStart = 8.6;
+                if (t < dropStart) {
+                  camera.position.set(Math.sin(t * 0.45) * 1.1, 2.7, 9.2 - t * 0.25);
+                  camera.lookAt(0, 2.4, 0);
+                  pMat.opacity = Math.min(0.35, t * 0.05);
+                } else {
+                  const dt = t - dropStart;
+                  const drop = Math.min(1, dt / 2.4);
+                  const shake = dt < 1.2 ? Math.sin(dt * 48) * 0.14 * (1 - dt / 1.2) : 0;
+
+                  camera.position.set(
+                    Math.sin(t * 0.3) * 0.8 + shake,
+                    1.55 + drop * 0.65 + shake,
+                    7.0 + drop * 4.2
+                  );
+                  camera.lookAt(0, 2.7 + drop * 2.1, -2);
+
+                  rift.material.opacity = Math.min(0.95, drop * 1.3);
+                  auraLight.intensity = drop * 24;
+                  dragon.position.y = 34 - drop * 27.5;
+                  wingL.rotation.z = Math.sin(t * 6.5) * 0.3;
+                  wingR.rotation.z = -Math.sin(t * 6.5) * 0.3;
+
+                  const flash = (Math.sin(dt * 22) > 0.75 && dt < 3.5) ? 1 : 0;
+                  flashLight.intensity = flash * 6;
+                  bolts.forEach((b, idx) => {
+                    b.material.opacity = (flash && ((Math.floor(dt * 10) + idx) % 2 === 0)) ? 0.95 : 0;
+                  });
+
+                  pMat.opacity = Math.min(0.95, 0.35 + drop * 0.65);
+                  const posArr = pGeo.attributes.position.array;
+                  for (let i = 0; i < P_COUNT; i++) {
+                    const s = pSeeds[i];
+                    const a = s.angle + t * 0.8;
+                    posArr[i * 3] = Math.cos(a) * s.radius;
+                    posArr[i * 3 + 1] = ((s.offset + t * s.speed) % 14);
+                    posArr[i * 3 + 2] = Math.sin(a) * s.radius - 2;
+                  }
+                  pGeo.attributes.position.needsUpdate = true;
+
+                  const kneel = Math.min(1, Math.max(0, (dt - 0.6) / 1.6));
+                  spiritAnimals.forEach((sa) => {
+                    sa.group.position.y = -kneel * 0.55;
+                    sa.torso.rotation.x = kneel * 0.35;
+                    sa.head.rotation.x = kneel * 0.65;
+                    sa.fl.rotation.x = -kneel * 1.1;
+                    sa.fr.rotation.x = -kneel * 1.1;
+                  });
+                }
+
+                renderer.render(scene, camera);
+              };
+              window.__READY__ = true;
+            };
+          </script>
+          </body>
+          </html>`;
+
+          async function main() {
+            const threePath = path.resolve('node_modules/three/build/three.min.js');
+            if (!fs.existsSync(threePath)) {
+              throw new Error(`Missing local Three.js at ${threePath}`);
+            }
+
+            const browser = await chromium.launch({
+              headless: true,
+              args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--use-gl=angle',
+                '--use-angle=swiftshader',
+                '--enable-unsafe-swiftshader',
+                '--disable-gpu-sandbox',
+                '--ignore-gpu-blocklist'
+              ]
+            });
+
+            const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+            page.on('pageerror', (err) => {
+              console.error('PAGE ERROR:', err);
+              process.exit(1);
+            });
+
+            await page.setContent(htmlContent, { waitUntil: 'domcontentloaded' });
+            await page.addScriptTag({ path: threePath });
+            await page.evaluate(() => window.initScene());
+            await page.waitForFunction(() => window.__READY__ === true, { timeout: 15000 });
+
+            const ffmpeg = spawn('ffmpeg', [
+              '-y',
+              '-f', 'image2pipe',
+              '-vcodec', 'mjpeg',
+              '-framerate', String(FPS),
+              '-i', '-',
+              '-c:v', 'libx264',
+              '-preset', 'veryfast',
+              '-crf', '19',
+              '-pix_fmt', 'yuv420p',
+              outMp4
+            ], { stdio: ['pipe', 'inherit', 'inherit'] });
+
+            let rendered = 0;
+            for (let f = startFrame; f < endFrame; f++) {
+              const t = PREVIEW_OFFSET_SEC + (f / FPS);
+              await page.evaluate((time) => window.renderFrame(time), t);
+              const buf = await page.screenshot({ type: 'jpeg', quality: 92 });
+              if (!ffmpeg.stdin.write(buf)) {
+                await new Promise((r) => ffmpeg.stdin.once('drain', r));
+              }
+              rendered++;
+            }
+
+            ffmpeg.stdin.end();
+            await new Promise((resolve, reject) => {
+              ffmpeg.on('close', (code) => code === 0 ? resolve() : reject(new Error(`FFmpeg exited ${code}`)));
+            });
+            await browser.close();
+
+            if (!fs.existsSync(outMp4) || fs.statSync(outMp4).size < 10000) {
+              throw new Error(`Invalid or empty output: ${outMp4}`);
+            }
+            console.log(`SUCCESS: ${outMp4} (${rendered} frames)`);
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          SCRIPT_EOF
+
+          node --check render_chunk.mjs
+
+      - name: Install Dependencies & Chromium
+        if: ${{ inputs.mode == 'full' || matrix.chunk == 0 }}
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Render Chunk ${{ matrix.chunk }}
+        if: ${{ inputs.mode == 'full' || matrix.chunk == 0 }}
+        env:
+          RENDER_MODE: ${{ inputs.mode }}
+          DURATION_SEC: ${{ inputs.duration_sec }}
+          CHUNK_INDEX: ${{ matrix.chunk }}
+        run: |
+          node render_chunk.mjs
+          ffprobe -v error -show_entries stream=width,height,nb_frames -of compact chunk_${{ matrix.chunk }}.mp4
+
+      - name: Upload Chunk ${{ matrix.chunk }}
+        if: ${{ inputs.mode == 'full' || matrix.chunk == 0 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: chunk_${{ matrix.chunk }}.mp4
+          compression-level: 0
+
+  merge-video:
+    needs: [generate-audio, render-chunks]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Artifacts Flat
+        uses: actions/download-artifact@v4
+        with:
+          path: ./merged_inputs
+          
